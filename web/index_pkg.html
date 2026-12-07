@@ -260,7 +260,7 @@ $("go").addEventListener("click", async () => {
     const ota = await up.find((id) => /^ota-/i.test(id.model));
     if (ota) {
       ota.link.close();
-      sayK((await up.resume(image, step)) ? "done" : "stopped");   /* (another firmware's loader: "foreign") */
+      sayK((await up.resume(image, step, meta.product)) ? "done" : "stopped");   /* (another firmware's loader: "foreign") */
     } else {
       await up.install(image, meta.product, step);
     }

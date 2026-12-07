@@ -96,6 +96,11 @@ static int ed_smp_erase(uint32_t k, uint32_t all)  /* header sector, or the whol
 {
     uint32_t i, took;
     int rc = 0;
+#if BOARD_SMK37
+    if (!SMP_USER_HAS(k))
+        return 1;
+    st_stock_release();                       /* before the first erase in USRFLASH: see storage.c */
+#endif
     usr_nz[k] = 0;
     for (i = 0; i < 16u; i++)
         usr_zone[k][i].n = 0;                     /* a sounding voice ends instead of reading 0xFF */
@@ -110,6 +115,10 @@ static int ed_smp_erase(uint32_t k, uint32_t all)  /* header sector, or the whol
 static int ed_smp_end(uint32_t k, const uint8_t *a, uint32_t na)
 {
     const smp_user_hdr_t *h = (const smp_user_hdr_t *)ed_smp_buf;
+#if BOARD_SMK37
+    if (!SMP_USER_HAS(k))
+        return 1;
+#endif
     if (ed_unpack7(a, na, ed_smp_buf, sizeof(smp_user_hdr_t)) != sizeof(smp_user_hdr_t))
         return 1;
     if (h->magic != SMP_USER_MAGIC || h->version != 1 || !h->nz || h->nz > 16u ||
@@ -447,12 +456,19 @@ static void ed_handle(const uint8_t *f, uint32_t n)   /* f: the bytes between F0
             return;
         off = (uint32_t)a[1] | (uint32_t)a[2] << 7 | (uint32_t)a[3] << 14;
         len = ed_unpack7(a + 4, na - 4u, ed_smp_buf, 256u);
+#if BOARD_SMK37
+        if (!SMP_USER_HAS(a[0]) || off < SMP_USER_DATA || (off & 0xFFu) || !len || off + len > SMP_USER_SIZE)
+#else
         if (off < SMP_USER_DATA || (off & 0xFFu) || !len || off + len > SMP_USER_SIZE)
+#endif
             rc = 1;
         else if (usr_nz[a[0]])
             rc = 4;                                        /* slot in use: SMP_BEGIN first (voices read it) */
         else {
             if (!(off & 0xFFFu)) {                         /* first write into a sector: erase it */
+#if BOARD_SMK37
+                st_stock_release();
+#endif
                 audio_silence();
                 rc = fl_erase4k(ed_smp_slot(a[0]) + off, &took) ? 2u : 0u;
             }
@@ -473,9 +489,9 @@ static void ed_handle(const uint8_t *f, uint32_t n)   /* f: the bytes between F0
         ed_b(usr_nz[a[0]] ? 4u : (uint32_t)ed_smp_end(a[0], a + 1, na - 1u));   /* Jangada: SMP_BEGIN first, as WRITE */
         break;
     case ED_SMP_INFO:                                      /* -> per slot: zones (0 = empty), name, data KiB */
-        ed_b(SMP_USER_SLOTS);
+        ed_b(SMP_USER_FLASH_SLOTS);
         ed_b(SMP_USER_SIZE / 1024u);
-        for (i = 0; i < SMP_USER_SLOTS; i++) {
+        for (i = 0; i < SMP_USER_FLASH_SLOTS; i++) {
             const smp_user_hdr_t *h = (const smp_user_hdr_t *)smp_user_xip(i);
             char nm[9] = {0};
             uint32_t j;

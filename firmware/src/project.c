@@ -630,7 +630,11 @@ static void autosave_tick(void)                /* main loop */
 static void autosave_resume(void)
 {
     int n;
+#if BOARD_SMK37
+    if (!flash_ok || bootguard.failed || (fm1_in.buttons & FM1_OCT_BOTH) == (1u << FM1_BTN_OCT_UP)) {
+#else
     if (!flash_ok || bootguard.failed || (fm1_in.buttons & 3u) == 2u) {
+#endif
         autosave_sum = 0;
         return;
     }
@@ -666,12 +670,15 @@ static void persist_boot(void)                    /* before settings_init / pane
 #if FELUCCA_FLASH
     persist_t p;
     uint32_t f = irq_save();
-    flash_ok = FL_FAR(fl_jedec_ram)() == 0x856014u;       /* the expected 1 MiB part, else stay RAM-only */
+    flash_ok = FL_JEDEC_OK(FL_FAR(fl_jedec_ram)());      /* the expected 1 MiB part, else stay RAM-only */
     irq_restore(f);
     if (!flash_ok)
         return;
     fl_plain_window_init();                        /* flash above 0x93000 reads as plaintext through XIP
                                                     * (user sample sets are played from there) */
+#if BOARD_SMK37
+    st_owner_check();                              /* wipe foreign SMK-37 firmware's data sectors before reading */
+#endif
     {
         uint32_t k;
         for (k = 0; k < SMP_USER_SLOTS; k++)

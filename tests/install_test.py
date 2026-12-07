@@ -67,8 +67,9 @@ class FakeFM1:
     """a MIDI backend with one FM-1 on it"""
 
     def __init__(self, image, identity="FM-1_015", name="FM-1", unplug_after=None, after_write="FM-1_900",
-                 stall_after=None, bad_addr=None):
+                 stall_after=None, bad_addr=None, loader=None):
         self.image, self.unplug_after, self.after_write = image, unplug_after, after_write
+        self.loader = loader or ("ota-FM-1_900", "Felucca Update")
         self.stall_after, self.bad_addr = stall_after, bad_addr
         self.served = self.bad = self.upgrades = 0
         self.sent, self.links, self.gen, self.lock = [], [], 0, threading.Lock()
@@ -123,7 +124,7 @@ class FakeFM1:
             if self.stall_after and self.served >= self.stall_after:
                 return
             if addr == I.FINISH_CHECK:
-                threading.Timer(0.05, self.boot, ("ota-FM-1_900", "Felucca Update")).start()
+                threading.Timer(0.05, self.boot, self.loader).start()
             elif addr == I.FINISH_WRITE:
                 threading.Timer(0.05, self.boot, (self.after_write, "Felucca")).start()
             else:
@@ -140,9 +141,9 @@ class FakeFM1:
 
 # ----------------------------------------------------------------- helpers ---
 
-def package(product="FM-1_900", marker=True, size=0x2000, damage=False):
+def package(product="FM-1_900", marker=True, size=0x2000, damage=False, blocks=I.BLOCKS, seed=7):
     """a package with a valid header and file list (one file: 0x400 to the end), as fm1pkg_make writes"""
-    img = bytearray((i * 7) & 0xFF for i in range(size))
+    img = bytearray((i * seed) & 0xFF for i in range(size))
     img[0x1800:0x1800 + 16] = I.LOADER_MARK if marker else bytes(16)
     data = bytes(img[0x400:])
     e = bytearray(0x50)
@@ -160,10 +161,10 @@ def package(product="FM-1_900", marker=True, size=0x2000, damage=False):
     if damage:
         img[0x1000] ^= 1
     raw = bytearray()
-    for i in range(I.BLOCKS):
+    for i in range(blocks):
         m = (ord(product[i]) + i + 1) & 0xFF if i < len(product) else 0x7D
         raw += img[i * I.KEEP:(i + 1) * I.KEEP] + bytes([m])
-    raw += img[I.BLOCKS * I.KEEP:]
+    raw += img[blocks * I.KEEP:]
     return bytes(raw)
 
 
@@ -259,6 +260,9 @@ def errors():
     dev = FakeFM1(image, identity="XY-9_001", name="usb-midi")
     rc, out, err = cli([p, "--yes"], dev)
     ok(rc == 6 and dev.upgrades == 0, "another model -> exit 6, nothing sent")
+    dev = FakeFM1(image, identity="ota-SMK-37 Pro_900", name="Felucca Update")
+    rc, out, err = cli([p, "--yes"], dev)
+    ok(rc == 6 and dev.upgrades == 0, "FM-1 package on an SMK in update mode -> exit 6 (wrong model), nothing sent")
     dev = FakeFM1(image, identity="ota-FM-1_015", name="FM-1 Update")
     rc, out, err = cli([p, "--yes"], dev)
     ok(rc == 6 and dev.upgrades == 0 and "another firmware" in err, "another firmware's update loader -> exit 6, nothing sent")
@@ -302,9 +306,71 @@ def against_js():
     ok(I.LOADER_MARK in raw, f"{clean.name} carries the Felucca loader marker")
 
 
+def smk():
+    """SMK-37 Pro: identities, port names, the 36-block stock package, the SMK install path"""
+    ok(I.PORT_RE.search("SMK-37 Pro Midi") and I.PORT_RE.search("FM-1") and not I.PORT_RE.search("IAC Driver Bus 1"),
+       "port names: SMK-37 Pro ports probed, FM-1 too, other gear not")
+    ident = I.parse_identity(b"\xF0" + I.pack7(bytes([0, 0x59, 0x11, 0, 0, 0]) + b"SMK-37 Pro_016" + bytes(14)) + b"\xF7")
+    ok(ident and ident.model == "SMK-37 Pro" and ident.version == 16 and I.model_of("ota-SMK-37 Pro_900") == "SMK-37 Pro",
+       "identity SMK-37 Pro_016 parses (model SMK-37 Pro, the space kept)")
+    raw36 = package("SMK-37 Pro_900", size=0x3000, blocks=36)
+    image36 = I.deinterleave(raw36)
+    ok(I.block_count(raw36) == 36 and len(image36) == len(raw36) - 36 and I.files_ok(image36)
+       and I.product_of(raw36) == "SMK-37 Pro_900", "36 blocks (synthetic): detected, logical image valid")
+    ok(not I.files_ok(I.logical_image(raw36)), "... a fixed 20-block deinterleave of it fails the CRCs")
+    for seed in range(1, 256):                  # a 20-block package with 0x7D at the 21st marker by chance
+        raw = package("FM-1_900", size=0x3000, seed=seed)
+        if raw[20 * I.BLK + I.KEEP] == 0x7D:
+            break
+    image = I.deinterleave(raw)
+    ok(I.block_count(raw) > 20 and image == I.logical_image(raw) and I.files_ok(image),
+       f"20 blocks with a 0x7D data byte at the 21st marker (seed {seed}): falls back to 20")
+    raw = package("FM-1_900")
+    ok(I.deinterleave(raw) == I.logical_image(raw), "a plain 20-block package: deinterleave == logical_image")
+
+    p = pkgfile("smk.fwsc", package("SMK-37 Pro_900"))
+    image = I.logical_image(package("SMK-37 Pro_900"))
+    dev = FakeFM1(image, identity="SMK-37 Pro_016", name="SMK-37 Pro Midi", after_write="SMK-37 Pro_900",
+                  loader=("ota-SMK-37 Pro_900", "Felucca Update"))
+    rc, out, err = cli([p, "--yes"], dev)
+    ok(rc == 0 and dev.bad == 0 and dev.upgrades == 2 and "SMK-37 Pro_900" in out,
+       "install on an SMK-37 Pro: running -> loader -> SMK-37 Pro_900")
+    dev = FakeFM1(image, identity="ota-SMK-37 Pro_900", name="Felucca Update", after_write="SMK-37 Pro_900")
+    rc, out, err = cli([p, "--yes"], dev)
+    ok(rc == 0 and dev.upgrades == 1, "SMK-37 Pro in Felucca's update mode -> finishes the write")
+    dev = FakeFM1(image, identity="SMK-37 Pro_016", name="SMK-37 Pro Midi")
+    rc, out, err = cli([pkgfile("fm1.fwsc", package("FM-1_900")), "--yes"], dev)
+    ok(rc == 6 and dev.upgrades == 0, "FM-1 package on an SMK-37 Pro -> exit 6 (wrong model), nothing sent")
+    dev = FakeFM1(image, identity="FM-1_015", name="FM-1")
+    rc, out, err = cli([p, "--yes"], dev)
+    ok(rc == 6 and dev.upgrades == 0, "SMK-37 Pro package on an FM-1 -> exit 6, nothing sent")
+
+    import os                                     # the stock package (outside this repo; read only)
+    v016 = Path(os.environ.get("SMK_STOCK_DIR") or ROOT / "no-stock-packages") / "SMK-37_Pro_016.fwsc"
+    if not v016.exists():
+        print("stock SMK-37 Pro V016: skipped (SMK_STOCK_DIR not set)")
+        return
+    raw = v016.read_bytes()
+    image = I.deinterleave(raw)
+    ok(I.block_count(raw) == 36 and I.product_of(raw) == "SMK-37 Pro_016" and I.files_ok(image),
+       "stock SMK-37_Pro_016.fwsc: 36 blocks, identity SMK-37 Pro_016, CRCs ok")
+    product, image2 = I.load_package(str(v016), False)
+    ok(product == "SMK-37 Pro_016" and image2 == image, "... accepted for the return to stock (pinned SHA-256)")
+
+
 wire()
 installs()
 errors()
+smk()
+# a package installs only on exactly its own model: each SMK model's build on that model, never FM-1 <-> SMK
+ok(I.same_model("SMK-37 Pro_016", "SMK-37 Pro_900") and I.same_model("ota-SMK-37 Elite_900", "SMK-37 Elite_900")
+   and I.same_model("MKE-P37_016", "MKE-P37_900") and I.same_model("FM-1_015", "FM-1_900")
+   and not I.same_model("SMK-37 Elite_016", "SMK-37 Pro_900") and not I.same_model("ota-MKE-P37_900", "SMK-37 Elite_900")
+   and not I.same_model("SMK-37 Pro_016", "MKE-P37_900") and not I.same_model("FM-1_015", "SMK-37 Pro_900")
+   and not I.same_model("ota-SMK-37 Pro_900", "FM-1_900") and not I.same_model("XY-9_001", "SMK-37 Pro_900"),
+   "models: a package only for exactly its own model (Pro, Elite, MKE-P37, FM-1)")
+ok(all(I.PORT_RE.search(n) for n in ("SMK-37 Elite", "MKE-P37", "STARRYKEY-37 PLAY", "Jangada", "Felucca", "Felucca Update")),
+   "port names: every SMK model and Jangada/Felucca probed")
 against_js()
 shutil.rmtree(TMP, ignore_errors=True)
 print(f"INSTALL TESTS FAILED ({failed})" if failed else "install tests passed")

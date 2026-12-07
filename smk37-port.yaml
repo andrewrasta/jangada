@@ -1,0 +1,121 @@
+# smk37-port.yaml: every decision for the Jangada SMK-37 port, in one place.
+#
+# Filled from the owner's answers (AGENTS.md, step 0) and implemented in step 4.
+# Patterns: docs/06-mapping-patterns.md.
+
+firmware:
+  name: Jangada
+  upstream: https://github.com/hugelton/Jangada
+  base: Jangada 1.1.0 (Felucca 1.3.1 fork)
+  family: felucca
+  board_layer: felucca
+  lost_on_smk:
+    - TRS MIDI IN / clock in (PH8 is a key matrix row on the SMK-37)
+    - USR3 user sample slot in flash (SMK USRFLASH window 0xC2000..0xE9FFF holds 2 x 80 KiB user sample slots instead of 3)
+  priorities:
+    - keep Jangada's held-layer workflow, UI, and manual intact
+    - 16 pads for step sequencing and held-layer tiles in the active palette colours
+    - hands-on mixing and macros on the 4 faders with soft takeover
+    - expressive playing across all 37 keys and wheels
+
+delivery:
+  mode: upstream
+  pr: ""
+  fork: ""
+  package: jangada-smk37.fwsc   # jangada-smk37.fwsc, jangada-smk37-elite.fwsc, jangada-smk37-mke.fwsc
+  usb_name: Jangada             # unchanged
+  data_family: JANGADA          # 7 chars; own family (SMK37DATAJANGADA); untagged stock data cleared on first boot
+  copyright: "Ported to the M-Vave SMK-37 by andrii.tsyhanok (ra5ta)."
+
+models:
+  - pro                         # SMK-37 Pro; also used for Starrykey 37 Play
+  - elite                       # SMK-37 Elite
+  - mke                         # MKE-P37
+
+keys:
+  middle: fm1                   # keys 5..31 (F3..G5) = the FM-1's 27 keys, velocity from the factory curves
+  outer: extend                 # keys 0..4 (C3..E3) and 32..36 (G#5..C6) routed through Jangada's key path
+  velocity: factory             # factory calibration curves (0xC1000 trimdat, read-only)
+
+pads:
+  pattern: steps                # the FM-1's 16 white keys F3..G5
+  order: reading                # steps/tiles: pads 1-8 top row (hardware pads 0..7), 9-16 bottom (8..15); keyboard notes: low row bottom
+  colours: screen_palette       # active palette colours (C_AMB theme / C_HI accent) from the screen
+  idle: dark
+  playhead: bright
+  picker:
+    enabled: false
+  velocity: true
+  notes: held layers show their key tiles on the 16 pads
+
+faders:
+  pattern: banks
+  takeover: soft                # a fader acts only once it moves (also after a bank change)
+  bank_button: FADER BANK
+  banks:
+    A: [level T1, level T2, level T3, level T4]
+    B: [macro M1, macro M2, macro M3, macro M4]
+    C: [reverb send T1, reverb send T2, reverb send T3, reverb send T4]
+    D: [delay send T1, delay send T2, delay send T3, delay send T4]
+  fixed: []
+  screen: bar
+
+wheels:
+  pitch:
+    target: bend
+    range_semitones: 2
+    applies_to: selected
+  mod:
+    target: vibrato
+    detail: "vibrato on selected track (and MIDI CC1 / MODW source)"
+  calibration: auto             # centre at power-on, range widens as seen, dead band
+
+rules:
+  no_doubles: true
+  doubles_allowed:
+    - fader banks A/B/C/D (track levels, macros M1-M4, reverb/delay sends)
+    - KNOB BANK opens MENU (same as holding HOME)
+    - "<" and ">" step pages back/forward (same as SELECT -1/+1)
+
+knobs:
+  layout: fm1                   # K1 MASTER, K2 SELECT, K3 ALGORITHM (track), K4 PRESETS, K5-K8 KNOB 1-4
+  K1: master                    # virtual MASTER pot
+  K2: select
+  K3: algorithm
+  K4: presets
+  K5: dial 1
+  K6: dial 2
+  K7: dial 3
+  K8: dial 4
+  step: detent                  # one encoder step per detent
+  pages: {}
+
+buttons:
+  map: printed                  # PATCH=HOME, CHORD=ENV, NOTE REPEAT=LFO, SCALE=SCL, PARA=EDIT, GLOBE=GLO, BT=SAVE, ARP=ARP, SEQ=SEQ, FX=FX, SEQ PLAY=PLAY, SEQ REC=REC, OCTAVE-/+=OCT-/+
+  names: firmware
+  extra:
+    KNOB BANK: MENU (same as HOME held)
+    FADER BANK: cycle fader bank A / B / C / D
+    "<": page back
+    ">": page forward
+
+power_on:
+  OCTAVE-: USB rescue mode
+  OCTAVE+: start a clean working project (skip autosave)
+  OCTAVE- + OCTAVE+: hardware calibration
+  OCTAVE- + OCTAVE+ held 5 s: mask-ROM bootloader (UBOOT)
+
+screen:
+  style: keep                   # keep Jangada's screen UI and palettes
+  colours: Jangada active palette colours on screen and pads
+  rules:
+    - group screens by meaning
+    - the screen shows what you touch first
+    - same colours and same places on screen and panel
+    - no hidden modes; play first, few menus
+
+pedal: none
+
+modes: {}
+
+open_questions: []

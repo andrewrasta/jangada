@@ -28,10 +28,21 @@
  *                         written: the update records go and the old firmware starts again)
  *   ldr_progress(done, total)
  * plus the ota.c hooks (frames, time, idle). */
+#include "../hal/fm1_cc.h"
 #define LDR_APP_LO 0x4000u
+#if BOARD_SMK37
+/* SMK-37 Pro: app area up to the stock PRCT end; records only in the VM, so ldr_session can never
+ * erase BTIF / USRTRIM (0xC0000..0xC1FFF, the key calibration) or anything above */
+#define LDR_APP_HI 0x9D000u
+#define LDR_REC_LO 0x9D000u
+#define LDR_REC_HI 0xC0000u
+_Static_assert(LDR_APP_HI <= LDR_REC_LO && LDR_REC_HI <= 0xC0000u && LDR_APP_LO >= 0x4000u,
+               "SMK loader windows must stay below BTIF / USRTRIM and above the head");
+#else
 #define LDR_APP_HI 0x93000u
 #define LDR_REC_LO 0x93000u                     /* update records live above the app ... */
 #define LDR_REC_HI 0xFC000u                     /* ... and below Felucca's globals */
+#endif
 
 static int ldr_fread(uint32_t off, void *p, uint32_t n);
 static int ldr_erase(uint32_t off);
@@ -87,6 +98,7 @@ static int ldr_chip_key(uint32_t *key)
 #define LDR_EBADPKG (-12)                       /* flash.bin as served does not match the package's CRC16 */
 #define LDR_ENOFIN (-13)                        /* no "success" from the host */
 #define LDR_EFLASH (-14)                        /* another flash chip: nothing written, the records dropped */
+#define LDR_EBOARD (-15)                        /* package for another board */
 
 /* the update records (RAM, and flash: a 4K boundary - 256) go: the SPL boots the app */
 static void ldr_records_drop(void)
@@ -110,8 +122,15 @@ static int ldr_pass(void)
     /* 1. UFW header + entry list (ota.c) */
     if ((rc = ota_ufw(hdr, &fl_off, &fl_size, &ota_off, &ota_len, &want)) != 0)
         return rc;
+#if BOARD_SMK37
+    if (!fl_off || fl_size > 0x100000u)
+        return -3;
+    if (fl_size != LDR_APP_HI)
+        return LDR_EBOARD;                               /* package for another board */
+#else
     if (!fl_off || fl_size < LDR_APP_HI)
         return -3;
+#endif
     /* 2. the package's app area must decrypt with this chip's key */
     if ((rc = ldr_chip_key(&key)) != 0)
         return -40 + rc;

@@ -22,6 +22,7 @@ FM-1 is in the update mode of another firmware (only the Jangada / Felucca
 loader, ota-FM-1_9XX, is resumed).
 """
 import argparse
+import hashlib
 import queue
 import re
 import sys
@@ -31,9 +32,12 @@ HS_QUERY = bytes([0xF0, 0x00, 0x32, 0x45, 0x00, 0x00, 0x00, 0x40, 0x7F, 0xF7])
 UPGRADE = bytes([0xF0, 0x22, 0x24, 0x35, 0x7F, 0xF7])
 FINISH_CHECK, FINISH_WRITE = 0xE0000000, 0xF0000000
 MAXDATA = 512
-BLOCKS, BLK, KEEP = 20, 0x30, 0x2F
+BLOCKS, BLK, KEEP = 20, 0x30, 0x2F         # BLOCKS: the identity blocks (more may follow, see block_count)
+MAX_BLOCKS = 64
 LOADER_MARK = b"FELUCCA-LOADER-1"
-PORT_RE = re.compile(r"fm-1|jangada|felucca|ota|composite|sinco|usb-midi", re.I)   # never probe other gear
+STOCK_V15_SHA256 = "db1642b2b6fa5c2cccb11ffd13878068bb28601678d3644049f99dc40e7edb8a"
+STOCK_SMK016_SHA256 = "2d98ce72530e71d617384963423820536f094501299e2cfec0a8d3c3fb6bcfb0"
+PORT_RE = re.compile(r"fm-1|smk|elite|mke-p37|starry|jangada|felucca|ota|composite|sinco|usb-midi", re.I)   # never probe other gear
 
 # seconds; the tests shorten them
 DELAY = {"open": 0.3, "start": 2.0, "reply": 0.01, "loader": 3.0, "reboot": 3.0, "retry": 1.0,
@@ -119,22 +123,69 @@ def parse_identity(pkt):
 # --------------------------------------------------------------- package ---
 
 def product_of(raw):
-    """the package identity ("FM-1_906"): one marker byte after each of the first 20 blocks"""
+    """the package identity ("FM-1_906", "SMK-37 Pro_016"): one marker byte after each of the first 20 blocks"""
     if len(raw) < BLOCKS * BLK:
         raise InstallError("badpkg", "not an FM-1 package (too short)")
     return "".join(chr((m - i - 1) & 0xFF) for i in range(BLOCKS) if (m := raw[i * BLK + KEEP]) != 0x7D)
 
 
-def logical_image(raw):
-    """the image the device reads during an update: the package without the 20 marker bytes"""
+def block_count(raw):
+    """interleave blocks: 20, then more while the marker is the unused 0x7D (SMK-37 Pro v016: 36).
+    A 20-block package can have 0x7D there by chance: deinterleave checks the CRCs and falls back."""
+    n = BLOCKS
+    while n < MAX_BLOCKS and (n + 1) * BLK <= len(raw) and raw[n * BLK + KEEP] == 0x7D:
+        n += 1
+    return n
+
+
+def logical_image(raw, blocks=BLOCKS):
+    """the image the device reads during an update: the package without the marker bytes"""
     out = bytearray()
-    for i in range(BLOCKS):
+    for i in range(blocks):
         out += raw[i * BLK:i * BLK + KEEP]
-    return bytes(out + raw[BLOCKS * BLK:])
+    return bytes(out + raw[blocks * BLK:])
+
+
+def files_ok(image):
+    """the logical image's header and file list are intact and flash.bin (0) / ota.bin (100) match their CRCs.
+    The stock packer's other entries store a CRC of something else: checked for their bounds only."""
+    if len(image) < 0x40:
+        return False
+    hdr = _dec(image[0:0x40])
+    if _crc16(hdr[2:0x40]) != int.from_bytes(hdr[0:2], "little"):
+        return False
+    count = int.from_bytes(hdr[8:10], "little")
+    if not 1 <= count <= 8 or len(image) < 0x40 + 0x50 * count:
+        return False
+    for i in range(count):
+        e = _dec(image[0x40 + i * 0x50:0x90 + i * 0x50])
+        typ = int.from_bytes(e[0:2], "little")
+        off, size = int.from_bytes(e[8:12], "little"), int.from_bytes(e[12:16], "little")
+        if off + size > len(image):
+            return False
+        if typ in (0, 100) and _crc16(image[off:off + size]) != int.from_bytes(e[4:6], "little"):
+            return False
+    return True
+
+
+def deinterleave(raw):
+    """the logical image: 20 blocks, or the detected count when the files' CRCs agree"""
+    n = block_count(raw)
+    if n != BLOCKS:
+        image = logical_image(raw, n)
+        if files_ok(image) or not files_ok(logical_image(raw, BLOCKS)):
+            return image
+    return logical_image(raw, BLOCKS)
 
 
 def model_of(text):
     return text.split("_")[0].removeprefix("ota-")
+
+
+def same_model(a, b):
+    """identities a and b name exactly the same model ("ota-" aside): a package installs only on its own model
+    (the SMK-37 Pro, SMK-37 Elite and MKE-P37 builds each on their own model, never an FM-1 and an SMK)"""
+    return model_of(a) == model_of(b)
 
 
 # ------------------------------------------------------------------ MIDI ---
@@ -353,10 +404,10 @@ class Updater:
     def install(self, dev, image, product, step=lambda *a: None):
         """running firmware -> loader -> new firmware; dev from find(). A device already in
         update mode only needs the write."""
-        if model_of(dev.id.text) != model_of(product):
+        if not same_model(dev.id.text, product):
             dev.link.close()
             raise InstallError("model", f"the device is {dev.id.text}, the package is for {product}")
-        if dev.id.loader and not re.fullmatch(r"ota-FM-1_9\d\d", dev.id.text, re.I):
+        if dev.id.loader and not re.fullmatch(r"ota-(FM-1|SMK-37 Pro|SMK-37 Elite|MKE-P37)_9\d\d", dev.id.text, re.I):
             dev.link.close()           # another firmware's loader: its image layout may differ (after SLOOP)
             raise InstallError("foreign", f"the FM-1 is in the update mode of another firmware ({dev.id.text}): "
                                           "finish that update with its own updater (M-UPGRADE), then install again")
@@ -375,14 +426,17 @@ def load_package(path, force):
     product = product_of(raw)
     if not re.fullmatch(r"[^_]+_\d+", product):
         raise InstallError("badpkg", f"{path}: not an FM-1 package (identity {product!r})")
-    if LOADER_MARK not in raw and not force:
+    official = hashlib.sha256(raw).hexdigest() in (STOCK_V15_SHA256, STOCK_SMK016_SHA256)
+    if LOADER_MARK not in raw and not official and not force:
         raise InstallError("badpkg", f"{path}: no Felucca update loader in this package; "
-                                     "only Felucca's own packages are installed (--force overrides)")
-    image = logical_image(raw)
-    bad = package_damage(image)
-    if bad:
-        raise InstallError("badpkg", f"{path}: damaged package ({bad}); nothing was written. "
-                                     "Download it again.")
+                                     "only Felucca's own packages and the unmodified official V15 (FM-1.fwsc) or "
+                                     "SMK-37 Pro V016 (SMK-37_Pro_016.fwsc) are installed (--force overrides)")
+    image = deinterleave(raw)
+    if not official:
+        bad = package_damage(image)
+        if bad:
+            raise InstallError("badpkg", f"{path}: damaged package ({bad}); nothing was written. "
+                                         "Download it again.")
     return product, image
 
 

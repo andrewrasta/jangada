@@ -11,10 +11,13 @@ const UPGRADE = [0xF0, 0x22, 0x24, 0x35, 0x7F, 0xF7];
 const MAXDATA = 512;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const IS_OTA = (id) => /^ota-/i.test(id.model);
-// the update loader of Jangada / Felucca / SLOOP packages ("ota-FM-1_9XX"). A device left in the update mode
-// of another firmware (the official updater's loader) is never written by an install of ours: its loader
-// may lay the image out differently (after SLOOP 2.3; tools/fm1_install.py does the same)
-export const OUR_LOADER = (id) => /^ota-FM-1_9\d\d$/i.test(id.text);
+// two models ("ota-" aside) are exactly the same: a package installs only on its own model (the SMK-37 Pro,
+// SMK-37 Elite and MKE-P37 builds each on their own model, never an FM-1 and an SMK)
+export const sameModel = (a, b) => a.replace(/^ota-/i, "") === b.replace(/^ota-/i, "");
+// the update loader of Jangada / Felucca / SLOOP packages ("ota-FM-1_9XX", "ota-SMK-37 Pro_9XX", ...). A device
+// left in the update mode of another firmware (the official updater's loader) is never written by an install of
+// ours: its loader may lay the image out differently (after SLOOP 2.3; tools/fm1_install.py does the same)
+export const OUR_LOADER = (id) => /^ota-(FM-1|SMK-37 Pro|SMK-37 Elite|MKE-P37)_9\d\d$/i.test(id.text);
 
 // errors carry a code the pages translate: notfound, model, stopped, noloader, lost, noreturn,
 // mismatch (detail: the identity the device reports), badreq, foreign (detail: the loader's identity)
@@ -179,7 +182,7 @@ export class Updater {
     const dev = await this.find((id) => !IS_OTA(id));
     if (!dev) throw fail("notfound", "FM-1 not found (USB cable, and no other app using it?)");
     const [model] = product.split("_");
-    if (dev.id.model !== model) { dev.link.close(); throw fail("model", `the device is ${dev.id.text}, the package is for ${product}`); }
+    if (!sameModel(dev.id.model, model)) { dev.link.close(); throw fail("model", `the device is ${dev.id.text}, the package is for ${product}`); }
     step("start", dev.id.text);
     dev.link.send(UPGRADE);
     await sleep(2000);
@@ -216,18 +219,23 @@ export class Updater {
   // its identity checked once the FM-1 is back; after Felucca 1.0 / SLOOP 2.3): that one is the official
   // loader's own image, as M-UPGRADE would write it
   async resume(image, onStep, opts = {}) {
+    const prod = typeof opts === "string" ? opts : opts && opts.product;
     const ota = await this.find(IS_OTA);
     if (!ota) return false;
-    if (!OUR_LOADER(ota.id) && !opts.product) {
+    if (!OUR_LOADER(ota.id) && !prod) {
       ota.link.close();
       throw fail("foreign", `the FM-1 is in the update mode of another firmware (${ota.id.text}): finish that update with its own updater`, ota.id.text);
     }
+    if (!sameModel(ota.id.model, prod ? prod.split("_")[0] : "FM-1")) {
+      ota.link.close();
+      throw fail("model", `the device is in the update mode of ${ota.id.text}, the package is for ${prod || "FM-1"}`, ota.id.text);
+    }
     const step = onStep || (() => {});
     if (!(await this.write(ota, image, step)).finished) return false;
-    if (opts.product) {
+    if (opts && opts.product) {
       step("reboot");
       await sleep(3000);
-      const back = await this.waitFor((id) => !IS_OTA(id), 40000);
+      const back = await this.waitFor((id) => !IS_OTA(id) && sameModel(id.model, opts.product.split("_")[0]), 40000);
       if (!back) throw fail("noreturn", "the FM-1 did not come back after the write: power-cycle it");
       back.link.close();
       if (back.id.text !== opts.product) throw fail("mismatch", `written, but the FM-1 reports ${back.id.text}`, back.id.text);

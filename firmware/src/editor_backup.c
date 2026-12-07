@@ -26,7 +26,11 @@
  * request, or the commit / abort; its own staged half is dropped). Included by editor.c. */
 #define ED_BK_RAW proj_io
 #define ED_BK_HOLD 15000u                            /* ms: a backup session without a request ends */
+#if BOARD_SMK37
+static const uint8_t ED_BK_IDS[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32, 33};
+#else
 static const uint8_t ED_BK_IDS[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 32, 33, 34};
+#endif
 #define ED_BK_N ((uint32_t)sizeof ED_BK_IDS)
 #define ED_BK_NONE 0xFFu
 #define ED_BK_STAGE 0xFEu
@@ -96,7 +100,7 @@ static const uint8_t *ed_bk_make(uint32_t id, uint32_t *len)
         if (up_bank[id - 6u].magic == UP_BANK_MAGIC)
             *len = sizeof up_bank[0];
         return (const uint8_t *)&up_bank[id - 6u];
-    } else if (id >= 32u && id < 32u + SMP_USER_SLOTS) {
+    } else if (id >= 32u && id < 32u + SMP_USER_FLASH_SLOTS) {
         const smp_user_hdr_t *h = (const smp_user_hdr_t *)smp_user_xip(id - 32u);
         if (usr_nz[id - 32u] && h->magic == SMP_USER_MAGIC && h->data_len <= SMP_USER_SIZE - SMP_USER_DATA)
             *len = SMP_USER_DATA + h->data_len;

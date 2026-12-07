@@ -11,6 +11,7 @@
  * Flash access goes through three hooks (also used by the host test):
  *   st_read(off, dst, n)   st_erase(off)   st_prog(off, src, n)
  */
+#include "../hal/fm1_flash_map.h"
 #define ST_MAGIC 0x554C4546u                   /* "FELU" */
 #define ST_SECTOR 4096u
 #define ST_PAYLOAD_OFF 256u
@@ -56,6 +57,43 @@ static uint32_t st_crc32(const void *p, uint32_t n)   /* zlib CRC-32, 4 bits per
     return ~c;
 }
 
+#if BOARD_SMK37
+/* SMK-37 Pro store:
+ *   9 A/B pairs in [0x9D000, 0xAF000), owner tag at 0xAF000:
+ *     0..3  0x9D000..0xA4FFF  OBJ_PROJECT0..3
+ *     4..5  0xA5000..0xA8FFF  OBJ_UPRESET0..1
+ *     6     0xA9000..0xAAFFF  OBJ_AUTOSAVE
+ *     7     0xAB000..0xACFFF  OBJ_FM6BANK0 (first half of FM6 bank 1)
+ *     8     0xAD000..0xAEFFF  OBJ_SETTINGS
+ *           0xAF000           ST_OWNER_TAG ("SMK37DATAJANGADA", 16 B)
+ *   3 A/B pairs in [0xB1000, 0xB7000):
+ *     0     0xB1000..0xB2FFF  OBJ_FM6BANK0 + 1 (second half of FM6 bank 1)
+ *     1..2  0xB3000..0xB6FFF  OBJ_FM6BANK2 + 0..1 (FM6 bank 2) */
+#define ST_SMK_BASE   0x0009D000u
+#define ST_SMK_AUTO   (ST_SMK_BASE + 6u * 2u * ST_SECTOR)   /* 0xA9000 */
+#define ST_SMK_FM60   (ST_SMK_BASE + 7u * 2u * ST_SECTOR)   /* 0xAB000 */
+#define ST_SMK_SETT   (ST_SMK_BASE + 8u * 2u * ST_SECTOR)   /* 0xAD000 */
+#define ST_OWNER_OFF  0x000AF000u
+#define ST_SMK_EXT    0x000B1000u
+_Static_assert(ST_SMK_SETT + 2u * ST_SECTOR == ST_OWNER_OFF, "SMK-37 store fits below owner tag");
+_Static_assert(ST_OWNER_OFF + 2u * ST_SECTOR == ST_SMK_EXT, "SMK-37 owner tag below ext store");
+_Static_assert(ST_SMK_EXT + 3u * 2u * ST_SECTOR <= 0xBB000u, "SMK-37 ext store fits below OTA area");
+
+static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy A (0) / B (1) */
+{
+    if (obj == OBJ_SETTINGS)
+        return ST_SMK_SETT + copy * ST_SECTOR;
+    if (obj == OBJ_AUTOSAVE)
+        return ST_SMK_AUTO + copy * ST_SECTOR;
+    if (obj == OBJ_FM6BANK0)
+        return ST_SMK_FM60 + copy * ST_SECTOR;
+    if (obj >= OBJ_FM6BANK0 + 1u)
+        return ST_SMK_EXT + (obj - (OBJ_FM6BANK0 + 1u)) * 2u * ST_SECTOR + copy * ST_SECTOR;
+    if (obj >= OBJ_UPRESET0)
+        return ST_SMK_BASE + (4u + obj - OBJ_UPRESET0) * 2u * ST_SECTOR + copy * ST_SECTOR;
+    return ST_SMK_BASE + (obj - OBJ_PROJECT0) * 2u * ST_SECTOR + copy * ST_SECTOR;
+}
+#else
 static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy A (0) / B (1) */
 {
     if (obj == OBJ_SETTINGS)
@@ -70,6 +108,7 @@ static uint32_t st_sector(uint32_t obj, uint32_t copy)  /* flash offset of copy 
         return 0xDC000u + (obj - OBJ_UPRESET0) * 2u * ST_SECTOR + copy * ST_SECTOR;
     return 0x97000u + (obj - OBJ_PROJECT0) * 2u * ST_SECTOR + copy * ST_SECTOR;
 }
+#endif
 
 static uint8_t st_buf[ST_PAYLOAD_MAX] __attribute__((aligned(4)));
 /* Jangada: what st_buf holds, CRC-checked (st_body; ~0 = nothing, also while st_save fills it): st_view of
@@ -190,3 +229,85 @@ static int st_save(uint32_t obj, const void *src, uint32_t len)
     }
     return 0;
 }
+
+#if BOARD_SMK37
+/* Two firmwares on the SMK-37 Pro (e.g. Felucca and Jangada) share [0x9D000, 0xB1000) and [0xB1000, 0xBB000) and both
+ * use ST_MAGIC ("FELU"), while their settings, projects and preset records have different layouts. Sector 0xAF000
+ * carries a 16-byte owner tag: if it is not ours at boot, our object sectors are erased and
+ * the tag is written, so switching firmware starts with a clean store. USRTRIM (0xC1000) and USRFLASH
+ * (0xC2000..0xE9FFF) are not touched here. */
+#ifndef FELUCCA_DATA_UNTAGGED_OK
+#define FELUCCA_DATA_UNTAGGED_OK 0               /* 0: untagged 0xAF000 also clears */
+#endif
+static const uint8_t ST_OWNER_TAG[16] = "SMK37DATAJANGADA";
+static uint8_t st_owner_cleared;
+
+/* The stock firmware (SMK-37 Pro V016) keeps its mapping in USRFLASH (0xC2000..0xEAFFF): global settings at 0xC2000
+ * (134 B, magic 0x3AA3), presets 0..7 at 0xC3000 + n * 0x5000 (10723 B in 3 sectors + 2 erased sectors each), and an
+ * 8-byte "usrdata\0" marker at 0xEAFF8 (inside FL_STOCK, 0xEA000): the stock boot checks only that marker and skips its
+ * factory init when it is there. While all of those sectors still look like the stock mapping, we leave 0xEA000 alone,
+ * so a user who never writes into USRFLASH can roll back to V016 with their stock presets intact. Before our first
+ * erase in USRFLASH (or if 0xC2000..0xE9FFF already holds non-stock data under a leftover marker), 0xEA000 is erased so V016
+ * re-inits cleanly on rollback instead of reading our data as its presets. */
+static int st_stock_tagged(void)
+{
+    static const uint8_t TAG[8] = {'u', 's', 'r', 'd', 'a', 't', 'a', 0};
+    uint8_t t[8];
+    uint32_t i;
+    if (st_read(FL_STOCKTAG_OFF, t, 8))
+        return 0;
+    for (i = 0; i < 8u; i++)
+        if (t[i] != TAG[i])
+            return 0;
+    return 1;
+}
+
+static int st_stock_intact(void)                /* the marker over the stock layout */
+{
+    uint8_t b[8];
+    uint32_t n, k, i, ff;
+    if (!st_stock_tagged() || st_read(FL_SMP_LO, b, 2) || b[0] != 0xA3u || b[1] != 0x3Au)
+        return 0;
+    for (n = 0; n < 8u; n++)                    /* each preset: its head written, its last two sectors erased */
+        for (k = 0; k < 3u; k++) {
+            if (st_read(FL_SMP_LO + 0x1000u + n * 0x5000u + (k ? 0x2000u + k * 0x1000u : 0u), b, 8))
+                return 0;
+            for (ff = 1, i = 0; i < 8u; i++)
+                ff &= b[i] == 0xFFu;
+            if (ff != (k != 0u))
+                return 0;
+        }
+    return 1;
+}
+
+static void st_stock_release(void)              /* erase the marker's sector, once: later calls find no marker */
+{
+    if (st_stock_tagged())
+        (void)st_erase(FL_STOCKTAG_LO);
+}
+
+static inline int st_in_usrflash(uint32_t off) { return off >= FL_SMP_LO && off < FL_SMP_HI; }
+
+static void st_owner_check(void)
+{
+    uint8_t tag[16];
+    uint32_t off, i, blank = 1;
+    if (!st_stock_intact())
+        st_stock_release();                     /* the marker over anything but the stock mapping: let it rebuild */
+    if (st_read(ST_OWNER_OFF, tag, sizeof tag))
+        return;
+    if (!memcmp(tag, ST_OWNER_TAG, sizeof tag))
+        return;
+    for (i = 0; i < sizeof tag; i++)
+        blank &= tag[i] == 0xFFu;
+    if (!blank || !FELUCCA_DATA_UNTAGGED_OK) {
+        for (off = ST_SMK_BASE; off < ST_OWNER_OFF; off += ST_SECTOR)
+            (void)st_erase(off);
+        for (off = ST_SMK_EXT; off < ST_SMK_EXT + 3u * 2u * ST_SECTOR; off += ST_SECTOR)
+            (void)st_erase(off);
+        st_owner_cleared = 1;
+    }
+    (void)st_erase(ST_OWNER_OFF);
+    (void)st_prog(ST_OWNER_OFF, ST_OWNER_TAG, sizeof ST_OWNER_TAG);
+}
+#endif

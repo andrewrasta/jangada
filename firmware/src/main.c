@@ -98,6 +98,115 @@ static void timer5_start(void)                 /* OSC /4 = 6 MHz, PRD 600 -> 10 
 }
 #endif
 
+#if BOARD_SMK37
+/* SMK-37 4x4 pads: reading order when a layer shows 4x4 tiles, keyboard order (low row at the bottom)
+ * when playing notes or on the KEY (LY_SCALE) layer. */
+static void smk_grid(void)
+{
+    smk_pad_grid = (uint8_t)(kb_layer != 0 && kb_layer != LY_SCALE);
+}
+
+/* SMK-37 faders F1..F4 with soft takeover: switching banks or loading a project does not jump parameters
+ * until the physical fader crosses the parameter's current value. */
+static void smk_faders(void)
+{
+    static int16_t prev_f[4] = {-1, -1, -1, -1};
+    static uint8_t picked[4];
+    uint32_t i;
+    if (fm1_in.adc_ok < 48u)
+        return;
+    if (smk_fbank_new) {
+        smk_fbank_new = 0;
+        for (i = 0; i < 4u; i++)
+            picked[i] = 0;
+    }
+    for (i = 0; i < 4u; i++) {
+        int32_t v = fm1_in.fader[i], prev = prev_f[i];
+        int16_t *vp = smk_fbank == 0u ? (is_drum(&trk[i]) ? &song.g[G_DRLVL] : &trk[i].p[P_LEVEL]) :
+                      smk_fbank == 1u ? &song.g[G_MAC1 + i] :
+                      smk_fbank == 2u ? (is_drum(&trk[i]) ? &song.g[G_DRREV] : &trk[i].p[P_REV]) :
+                                        &trk[i].p[P_DLY];
+        if (prev < 0) {
+            prev_f[i] = (int16_t)v;
+            continue;
+        }
+        if (v == prev)
+            continue;
+        prev_f[i] = (int16_t)v;
+        if (!picked[i]) {
+            int32_t cur = *vp;
+            if (!((prev <= cur && v >= cur) || (prev >= cur && v <= cur) ||
+                  (v - cur >= -3 && v - cur <= 3)))
+                continue;
+            picked[i] = 1;
+        }
+        *vp = (int16_t)clamp(v, 0, 127);
+        ui_input_ms = fm1_ms;
+    }
+}
+
+/* SMK-37 pitch and mod wheels: self-calibrating. Pitch wheel captures its rest center at boot and
+ * expands its span as moved; mod wheel captures its rest minimum and expands its span upward (waiting
+ * for ~12% ADC travel before first engaging so an uncalibrated wheel at rest stays at 0). */
+static void smk_wheels(void)
+{
+    static int32_t pmid = -1, pmin, pmax, mmin = -1, mmax;
+    static int16_t last_bend;
+    static uint8_t last_mw;
+    uint32_t sel = song.sel % NTRK, ch = trk_midi_ch(sel);
+    int32_t raw, d, span, bend = 0, mw = 0;
+    if (fm1_in.adc_ok < 48u)
+        return;
+    raw = fm1_in.wheel[0];
+    if (pmid < 0) {
+        pmid = raw;
+        pmin = raw - 180;
+        pmax = raw + 180;
+    }
+    if (raw < pmin)
+        pmin = raw;
+    if (raw > pmax)
+        pmax = raw;
+    d = raw - pmid;
+    if (d > 24 || d < -24) {
+        span = d > 0 ? pmax - pmid - 24 : pmid - pmin - 24;
+        if (span < 60)
+            span = 60;
+        bend = clamp((d > 0 ? d - 24 : d + 24) * 8192 / span, -8192, 8191);
+    }
+    if ((int16_t)bend != last_bend) {
+        uint32_t u = (uint32_t)(bend + 8192);
+        last_bend = (int16_t)bend;
+        trk[sel].bend16 = (int16_t)(bend * 2);      /* ±2 semitones in 1/8192-semitone units */
+        fm1_irq_off();
+        midi_out_event(0x0Eu | (0xE0u | ch) << 8 | (u & 0x7Fu) << 16 | ((u >> 7) & 0x7Fu) << 24);
+        fm1_irq_on();
+        ui_input_ms = fm1_ms;
+    }
+    raw = fm1_in.wheel[1];
+    if (mmin < 0) {
+        mmin = raw;
+        mmax = raw + 120;
+    }
+    if (raw < mmin)
+        mmin = raw;
+    if (raw > mmax)
+        mmax = raw;
+    d = raw - mmin;
+    span = mmax - mmin - 18;
+    if (d > 18 && span >= 100)
+        mw = clamp((d - 18) * 127 / span, 0, 127);
+    if ((uint8_t)mw != last_mw) {
+        last_mw = (uint8_t)mw;
+        trk[sel].mw = (uint8_t)mw;
+        fm1_irq_off();
+        midi_out_event(0x0Bu | (0xB0u | ch) << 8 | 1u << 16 | ((uint32_t)mw & 0x7Fu) << 24);
+        fm1_irq_on();
+        ui_input_ms = fm1_ms;
+    }
+}
+#endif
+
 static void hexs(char *b, uint32_t v)
 {
     uint32_t i;
@@ -205,6 +314,10 @@ static void fm1_main(void)
     felucca_dbg.prev_rst = fm1_boot.p3_rst;
     fm1_input_init();
     fm1_adc_init();
+#if BOARD_SMK37 && FELUCCA_FLASH
+    if (flash_ok)
+        smk_trim_load(fm1_xip_ptr(SMK_TRIM_FLASH));     /* factory per-key velocity trim at 0xC1000 (read-only) */
+#endif
     panel_init();
     felucca_init();
     knob = master_boot();
@@ -233,7 +346,11 @@ static void fm1_main(void)
     fm1_guard_lock_top();
     fm1_irq_enable_all();
     fm1_delay_ms(30);
+#if BOARD_SMK37
+    if ((fm1_in.buttons & FM1_OCT_BOTH) == FM1_OCT_BOTH) {
+#else
     if ((fm1_in.buttons & 3u) == 3u) {
+#endif
         panel_setup();                        /* OCT- + OCT+ held at power-on */
         settings_save();
     }
@@ -331,8 +448,16 @@ static void fm1_main(void)
         felucca_dbg.home = ui.home;
         felucca_dbg.stage = 1;
         ui_input();
+#if BOARD_SMK37
+        smk_grid();
+        smk_faders();
+        smk_wheels();
+#endif
         felucca_dbg.stage = 2;
         ui_leds();
+#if BOARD_SMK37
+        padled_flush();
+#endif
         ui_draw();
 #if FELUCCA_FLASH
         autosave_tick();                                /* Jangada: the working project into flash, when quiet */
@@ -340,6 +465,10 @@ static void fm1_main(void)
         felucca_dbg.stage = 9;
         while (fm1_ms - m < 15u) {                               /* ~60 UI frames/s at most */
             ui_input();
+#if BOARD_SMK37
+            smk_wheels();
+            smk_grid();
+#endif
 #if FELUCCA_OTA
             ed_service();                       /* editor replies without waiting for the next frame */
 #if FELUCCA_DX7 && FELUCCA_FLASH

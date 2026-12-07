@@ -140,10 +140,17 @@ static void con_flr(const char *p)                  /* flash read over SPI (no X
     static uint8_t b[256];
     int ok, ok2;
     uint32_t a = con_num(&p, &ok), n = con_num(&p, &ok2), i;
+#if BOARD_SMK37
+    if (!ok || a < 0x9D000u || a >= 0x100000u) {
+        con_puts("usage: flr OFFSET [LEN<=256]   (0x9D000..0xFFFFF)\r\n");
+        return;
+    }
+#else
     if (!ok || a < 0x93000u || a >= 0x100000u) {
         con_puts("usage: flr OFFSET [LEN<=256]   (0x93000..0xFFFFF)\r\n");
         return;
     }
+#endif
     if (!ok2 || !n)
         n = 64;
     if (n > 256u)
@@ -434,10 +441,76 @@ static void con_voices(void)
     con_kv("playing", song.playing);
 }
 
+#if BOARD_SMK37
+static void con_smk(void)
+{
+    uint32_t i;
+    con_kx("buttons", fm1_in.buttons);
+    con_kx("notes", fm1_in.notes);
+    con_kx("keys_lo", (uint32_t)fm1_in.keys);
+    con_kx("keys_hi", (uint32_t)(fm1_in.keys >> 32));
+    con_kv("fbank", smk_fbank);
+    con_kv("pitch_adc", fm1_in.wheel[0]);
+    con_kv("mod_adc", fm1_in.wheel[1]);
+    for (i = 0; i < 4u; i++) {
+        char k[8] = {'f', 'a', 'd', 'e', 'r', (char)('1' + i), 0, 0};
+        con_kv(k, fm1_in.fader[i]);
+    }
+    con_kv("adc_ok", (int32_t)fm1_in.adc_ok);
+    con_kv("adc_miss", (int32_t)fm1_in.adc_miss);
+}
+
+static void con_leds(const char *p)
+{
+    int ok1, ok2, ok3;
+    uint32_t r = con_num(&p, &ok1), g = con_num(&p, &ok2), b = con_num(&p, &ok3), i;
+    if (!ok1) {
+        con_puts("usage: leds R G B\r\n");
+        return;
+    }
+    if (!ok2)
+        g = r;
+    if (!ok3)
+        b = g;
+    for (i = 0; i < PADLED_N; i++)
+        padled_set(i, (uint8_t)r, (uint8_t)g, (uint8_t)b);
+    padled_hold_until = fm1_ms + 3000u;
+    padled_flush();
+    con_puts("leds ok\r\n");
+}
+
+static void con_padtest(void)
+{
+    uint32_t i, j;
+    padled_hold_until = fm1_ms + 2000u;
+    for (i = 0; i < PADLED_N; i++) {
+        for (j = 0; j < PADLED_N; j++)
+            padled_set(j, 0, 0, 0);
+        padled_set(i, 180, 40, 120);
+        padled_flush();
+        con_kv("pad", (int32_t)i + 1);
+        fm1_delay_ms(80);
+    }
+    ui.force = 1;
+}
+#endif
+
 static void con_exec(const char *p)
 {
     if (con_word(&p, "help") || con_word(&p, "?"))
-        con_puts("status  dbg  crash  params  color [N|NAME]  preset E I [T]  t4 [drum|synth]  g ID [VAL]  punch N|off  voices  droneoff  cpu2 [on|off|clr]  vdd [S [D]]  p33 ADDR [BYTE]  memr ADDR [LEN]  flr OFF [LEN]  uboot yes\r\n");
+        con_puts("status  dbg  crash  params  color [N|NAME]  preset E I [T]  t4 [drum|synth]  g ID [VAL]  punch N|off  voices  droneoff  cpu2 [on|off|clr]  vdd [S [D]]  p33 ADDR [BYTE]  memr ADDR [LEN]  flr OFF [LEN]"
+#if BOARD_SMK37
+                 "  smk  padtest  leds R G B"
+#endif
+                 "  uboot yes\r\n");
+#if BOARD_SMK37
+    else if (con_word(&p, "smk"))
+        con_smk();
+    else if (con_word(&p, "padtest"))
+        con_padtest();
+    else if (con_word(&p, "leds"))
+        con_leds(p);
+#endif
     else if (con_word(&p, "status"))
         con_status();
     else if (con_word(&p, "cpu2")) {                   /* Jangada 1.0: the second core's split on / off */

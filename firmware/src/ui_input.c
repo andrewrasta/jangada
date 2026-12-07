@@ -4,6 +4,17 @@
 /* ----------------------------------------------------------- LEDs --- */
 /* The LED picture is built off-line and copied one byte per column: clearing
  * and relighting would let the 10 kHz scan catch the dark gap and flicker. */
+#if BOARD_SMK37
+#define LED_BUF 64u                                 /* bit-addressed: 0..17 buttons, 32..58 keys */
+#define LED_KEY0 32u
+static uint8_t smk_fbank, smk_fbank_new;            /* FADER BANK: 0 LEVEL, 1 MACROS, 2 REV, 3 DLY */
+static void led_pos_init(void) {}
+static void led_put(uint8_t *nl, uint32_t id, int on)
+{
+    if (on && id < LED_BUF)
+        nl[id >> 3] |= (uint8_t)(1u << (id & 7u));
+}
+#else
 static uint8_t led_pos[41];                        /* (col << 3) | row bit, 0xFF = none */
 
 static void led_pos_init(void)
@@ -24,6 +35,9 @@ static void led_put(uint8_t *nl, uint32_t id, int on)
     if (q != 0xFF && on)
         nl[q >> 3] |= (uint8_t)(1u << (q & 7u));
 }
+#define LED_BUF FM1_NCOL
+#define LED_KEY0 14u
+#endif
 
 static const uint8_t FAM_BTN[FAM_COUNT] = {B_HOME, B_ENV, B_LFO, B_FX, B_SCL, B_EDIT, B_GLO, B_SAVE,
                                            B_ARP, B_SEQ, B_REC};   /* button of each page family */
@@ -104,11 +118,61 @@ static uint32_t lights_keys_mask(uint32_t *root)
     return m;
 }
 
+#if BOARD_SMK37
+static int smk_btn_free(uint32_t id)               /* a button none of the 14 panel roles claimed */
+{
+    uint32_t i;
+    for (i = 0; i < NB; i++)
+        if (panel.btn[i] == id)
+            return 0;
+    return 1;
+}
+
+/* Button LEDs (74HC595) and WS2812 RGB pad LEDs from the four light bitmaps. Pad colours follow the
+ * screen palette: C_AMB (theme) for dim/backlight pads, C_HI (accent) for lit keys/steps. */
+static void smk_leds(const uint8_t *nl, const uint8_t *dl, const uint8_t *bl, const uint8_t *br)
+{
+    static const uint8_t BG_DIV[LIGHTS_N] = {0, 12, 7, 4};   /* menu LIGHTS: OFF / LOW / MID / HIGH */
+    uint32_t bgd = BG_DIV[lights_lvl % LIGHTS_N];
+    uint16_t ct = C_AMB, ca = C_HI;
+    uint32_t tr = ((ct >> 11) & 31u) * 200u / 31u, tg = ((ct >> 5) & 63u) * 200u / 63u, tb = (ct & 31u) * 200u / 31u;
+    uint32_t ar = ((ca >> 11) & 31u) * 220u / 31u, ag = ((ca >> 5) & 63u) * 220u / 63u, ab = (ca & 31u) * 220u / 31u;
+    uint32_t i, k;
+    smk_pad_grid = (uint8_t)(kb_layer != 0 && kb_layer != LY_SCALE);
+    for (i = 0; i < FM1_NBTN; i++) {
+        uint32_t lit = (nl[i >> 3] >> (i & 7u)) & 1u;
+        uint32_t brt = (br[i >> 3] >> (i & 7u)) & 1u;
+        if (i == SMK_BTN_FADER_BANK && smk_btn_free(i) && smk_fbank != 0u)
+            lit = 1;
+        fm1_led_key(i, (int)(lit || (brt && ((fm1_ms & 512u) != 0u))));
+    }
+    if (padled_hold_until && (int32_t)(padled_hold_until - fm1_ms) > 0)
+        return;
+    for (i = 0; i < SMK_NPAD; i++) {
+        uint32_t pad = SMK_PAD_OF_WHITE(i);
+        uint32_t id, lit, dim, bgi;
+        k = SMK_WHITE_NOTE[i];
+        id = LED_KEY0 + k;
+        lit = (nl[id >> 3] >> (id & 7u)) & 1u;
+        dim = (dl[id >> 3] >> (id & 7u)) & 1u;
+        bgi = (bl[id >> 3] >> (id & 7u)) & 1u;
+        if (lit)
+            padled_set(pad, (uint8_t)ar, (uint8_t)ag, (uint8_t)ab);
+        else if (dim)
+            padled_set(pad, (uint8_t)(tr / 4u), (uint8_t)(tg / 4u), (uint8_t)(tb / 4u));
+        else if (bgi && bgd)
+            padled_set(pad, (uint8_t)(tr / bgd), (uint8_t)(tg / bgd), (uint8_t)(tb / bgd));
+        else
+            padled_set(pad, 0, 0, 0);
+    }
+}
+#endif
+
 /* three layers of light (fm1_input.h): lit (nl), the glow (dl: landmarks, NOTES under a layer's keys)
  * and the backlight (bl: menu LIGHTS, every button and the KEYS) */
 static void ui_leds(void)
 {
-    uint8_t nl[FM1_NCOL] = {0}, dl[FM1_NCOL] = {0}, bl[FM1_NCOL] = {0}, br[FM1_NCOL] = {0};
+    uint8_t nl[LED_BUF] = {0}, dl[LED_BUF] = {0}, bl[LED_BUF] = {0}, br[LED_BUF] = {0};
     uint32_t k, c, keys, glow = 0, back, sounding = lights_notes ? keys_sounding(TSEL) : 0u;
     uint32_t fam = cur_fam();
     static uint8_t ready;
@@ -139,13 +203,17 @@ static void ui_leds(void)
         back &= ~root;
     }
     for (k = 0; k < 27u; k++) {
-        led_put(nl, 14u + k, (int)((keys >> k) & 1u));
-        led_put(dl, 14u + k, (int)((glow >> k) & 1u));
-        led_put(bl, 14u + k, (int)((back >> k) & 1u));
+        led_put(nl, LED_KEY0 + k, (int)((keys >> k) & 1u));
+        led_put(dl, LED_KEY0 + k, (int)((glow >> k) & 1u));
+        led_put(bl, LED_KEY0 + k, (int)((back >> k) & 1u));
     }
     if (lights_lvl)                                     /* menu LIGHTS: every button glows, the lit ones full */
         for (k = 0; k < NB; k++)
             led_put(bl, panel.btn[k], 1);
+#if BOARD_SMK37
+    (void)c;
+    smk_leds(nl, dl, bl, br);
+#else
     for (c = 0; c < FM1_NCOL; c++) {
         fm1_led[c] = nl[c];
         fm1_led_dim[c] = dl[c];
@@ -153,6 +221,7 @@ static void ui_leds(void)
         fm1_led_breath[c] = (uint8_t)(br[c] & ~nl[c]);
     }
     fm1_led_bg_ns = LIGHTS_NS[lights_lvl % LIGHTS_N];
+#endif
 }
 
 /* ---------------------------------------------------------- input --- */
@@ -507,13 +576,33 @@ static void ui_input(void)
     uint32_t arp = btn_hold(&ui.arp_t0, B_ARP, now, !ui.menu);
     uint32_t lfo = btn_hold(&ui.lfo_t0, B_LFO, now, 0);   /* (0.9.7: a tap opens LFO; held: MOMENTARY) */
     int32_t s;
+#if BOARD_SMK37
+    uint32_t smk_kb;
+    int32_t smk_lr;
+#endif
     static int8_t punch_shown = -1;
     t4_follow();
     pc_service();                                       /* MIDI Program Change (ui.c) */
     if (pressed || notes || fm1_in.buttons || fm1_in.notes)
         ui_input_ms = fm1_ms;                           /* Jangada: not idle (project.c autosave) */
+#if BOARD_SMK37
+    if ((pressed & (1u << SMK_BTN_FADER_BANK)) && smk_btn_free(SMK_BTN_FADER_BANK)) {
+        static const char *const FB[4] = {"A  LEVEL", "B  MACROS", "C  REV", "D  DLY"};
+        pressed &= ~(1u << SMK_BTN_FADER_BANK);
+        smk_fbank = (uint8_t)((smk_fbank + 1u) & 3u);
+        smk_fbank_new = 1;
+        ui_say("FADER BANK ", FB[smk_fbank]);
+    }
+#endif
     fm6_ask_input(&pressed);                            /* Jangada 0.6: "FM6 BANK n? SAVE=YES" */
     layers_input(&pressed, fm1_ms);                     /* Jangada: FX / GLO tap, hold, lock (ui_layers.c) */
+#if BOARD_SMK37
+    smk_kb = (pressed & (1u << SMK_BTN_KNOB_BANK)) && smk_btn_free(SMK_BTN_KNOB_BANK);
+    smk_lr = ((pressed & (1u << SMK_BTN_RIGHT)) && smk_btn_free(SMK_BTN_RIGHT) ? 1 : 0) -
+             ((pressed & (1u << SMK_BTN_LEFT)) && smk_btn_free(SMK_BTN_LEFT) ? 1 : 0);
+    if (smk_kb && !layer_now() && home == BT_NONE && !ui.home_t0)
+        home = BT_HOLD;                                 /* KNOB BANK: open / close MENU, as HOME held */
+#endif
     ml_poll();                                          /* MIDI LEARN: a CC came for the picked parameter */
     fm6_poll();                                         /* Jangada: FM6 PTCH turned -> its patch */
     /* Jangada: the punch-in effect's name on screen when one starts (ui_layers.c: the FX layer) */
@@ -571,6 +660,12 @@ static void ui_input(void)
     if (ui.menu) {                                      /* HOME / REC taps do nothing here */
         if (ui.rec_t0)
             ui.rec_t0 |= 2u;                            /* a REC press in the menu is no tap later */
+#if BOARD_SMK37
+        if (smk_lr && ui.menu == 1) {
+            ui.menu_sel = (uint8_t)((ui.menu_sel + (smk_lr > 0 ? 1u : MI_COUNT - 1u)) % MI_COUNT);
+            menu_new_armed = 0;
+        }
+#endif
         if (!ui.home_t0)
             menu_input(pressed);
         return;
@@ -611,6 +706,14 @@ static void ui_input(void)
         enc_drop();
         return;
     }
+#if BOARD_SMK37
+    if (smk_lr && layer_now() == LY_STEP) {             /* < / > on the SEQ layer: step page 1..4 */
+        ly.page = (uint8_t)clamp((int32_t)ly.page + smk_lr, 0, (int32_t)((trk_len(TSEL) - 1u) / 16u));
+        ly.used = 1;
+    } else if (smk_lr && !ui.home && !layer_now()) {    /* < / > on a page: previous / next page in the family */
+        open_family_dir(cur_page()->fam, smk_lr < 0);
+    }
+#endif
     if (home == BT_TAP) {                               /* HOME acts on release: a hold opens the menu */
         if (vis_shown()) {                              /* 0.7: the visualiser shown: HOME, as from any page */
             vis_on = 0;
@@ -622,7 +725,11 @@ static void ui_input(void)
         }
     }
     cursor_fix();                                       /* LEN may have changed (knob, editor, load) */
+#if BOARD_SMK37
+    for (id = 0; id < FM1_NBTN; id++) {
+#else
     for (id = 0; id < 14u; id++) {
+#endif
         if (!((pressed >> id) & 1u))
             continue;
         b = panel_btn_of(id);
@@ -765,7 +872,11 @@ static void panel_setup(void)
             if (fm1_ms - t0 > SETUP_IDLE_MS)
                 goto timeout;
         }
+#if BOARD_SMK37
+        for (id = 0; id < FM1_NBTN; id++)
+#else
         for (id = 0; id < 14u; id++)
+#endif
             if (((p & ~used) >> id) & 1u)
                 break;
         panel.btn[i] = (uint8_t)id;
@@ -777,6 +888,21 @@ static void panel_setup(void)
         int32_t st = 0;
         draw_text_box(0, 80, 240, &FONT_S, "TURN RIGHT", C_GRAY, 1);
         draw_text_box(0, 100, 240, &FONT_L, E_NAME[i], C_WHITE, 1);
+#if BOARD_SMK37
+        for (e = 0; e < FM1_NENC; e++)
+            fm1_enc_take(e);
+        t0 = fm1_ms;
+        for (;;) {
+            fm1_wdt_feed();
+            if (fm1_ms - t0 > SETUP_IDLE_MS)
+                goto timeout;
+            for (e = 0; e < FM1_NENC; e++)
+                if (!((used >> e) & 1u) && (st = fm1_enc_take(e)) != 0)
+                    break;
+            if (e < FM1_NENC)
+                break;
+        }
+#else
         for (e = 0; e < 7u; e++)
             fm1_enc_take(e);
         t0 = fm1_ms;
@@ -790,6 +916,7 @@ static void panel_setup(void)
             if (e < 7u)
                 break;
         }
+#endif
         panel.enc[i] = (uint8_t)e;
         panel.dir[i] = (int8_t)(st > 0 ? 1 : -1);
         used |= 1u << e;

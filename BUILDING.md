@@ -38,6 +38,14 @@ On Linux x86-64 the toolchain runs natively and Docker is not needed.
 ./build.sh
 ```
 
+To build for the **M-VAVE SMK-37** (`Pro`, `Elite`, or `MKE`), set `BOARD=smk37` (see [SMK37.md](SMK37.md)):
+
+```
+BOARD=smk37 ./build.sh                       # build/jangada-smk37.fwsc (SMK-37 Pro)
+BOARD=smk37 SMK_MODEL=elite ./build.sh       # build/jangada-smk37-elite.fwsc (SMK-37 Elite)
+BOARD=smk37 SMK_MODEL=mke ./build.sh         # build/jangada-smk37-mke.fwsc (MKE)
+```
+
 `JIELI_TOOLCHAIN` and `AC79_SDK` override the default locations
 (`~/.jieli/toolchain`, `~/fw-AC79_AIoT_SDK`).
 

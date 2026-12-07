@@ -28,6 +28,8 @@ A *felucca* is a Nile sailboat; a *jangada* is the Brazilian one.
 
 > Use at your own risk. The FM-1's boot area is never touched, and you can go back to the
 > official firmware at any time.
+>
+> **M-VAVE SMK-37 (Pro, Elite, MKE):** Jangada also runs on the 37-key SMK-37 family with velocity keys and pads, 8 encoders, 4 banked faders, and pitch/mod wheels — see **[SMK37.md](SMK37.md)**.
 
 <p align="center"><img src="docs/screens.png" alt="Jangada screens: HOME, TRACKS, DRONE, the layers, KIT, DIST, MASTER, FM6, menu" width="100%"></p>
 

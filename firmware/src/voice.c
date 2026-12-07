@@ -569,6 +569,9 @@ static uint32_t track_render(track_t *t, int32_t *out, uint32_t n)
     /* TUNE in cents: whole 1/16 semitones in the pitch, the rest as a fine factor (no dead zone) */
     int32_t tune = song.g[G_TUNE] >= 0 ? song.g[G_TUNE] * 16 / 100 : -((-song.g[G_TUNE] * 16 + 99) / 100);
     int32_t tune_fine = (song.g[G_TUNE] * 16 - tune * 100) * 2367 / 16000;   /* rest, in 1/4096 (1 ct = 2.367) */
+#if BOARD_SMK37
+    int32_t bend16 = t->bend16;
+#endif
     uint32_t nr = 0, fade = t->xf_on && t->xf, mods = mod_active(t), dr;
     int16_t pe_new[NEDIT], keep[NEDIT];
     for (i = 0; i < n; i++)
@@ -582,6 +585,15 @@ static uint32_t track_render(track_t *t, int32_t *out, uint32_t n)
         env_sync_block(t);
     if (e->block)                                       /* the engine's per-part work (DRAWBAR: bars, rotor) */
         e->block(t);
+#if BOARD_SMK37
+    if (t->mw) {
+        uint32_t k;
+        for (k = 0; k < NMOD && !(p[P_M1SRC + 3u * k] == MS_MODW && p[P_M1AMT + 3u * k]); k++)
+            ;
+        if (k == NMOD)
+            bend16 += (t->lfo_val * (int32_t)t->mw) >> 19;   /* default mod-wheel vibrato: up to +-0.5 semitone */
+    }
+#endif
     for (i = 0; i < NVOICE; i++) {
         voice_t *v = &t->v[i];
         vmod_t m;
@@ -624,7 +636,11 @@ static uint32_t track_render(track_t *t, int32_t *out, uint32_t n)
             int32_t md[3] = {0, 0, 0};
             uint32_t moved = mods ? mod_voice(t, e, v, lfo, m.envq15, md, keep) : 0;
             pitch = v->pitch_cur + tune + ((lfo * p[P_LD_PIT] * 3) >> 15) + ((m.envq15 * p[P_ED_PIT] * 3) >> 15) + md[1] +
+#if BOARD_SMK37
+                    bend16;                             /* (Jangada: MIDI pitch bend + default mod-wheel vibrato) */
+#else
                     t->bend16;                          /* (Jangada: MIDI pitch bend) */
+#endif
             m.pitch16 = clamp(pitch, 0, 2047);
             m.inc = PITCH_INC[m.pitch16];
             m.fine = v->fine + tune_fine;                   /* (Jangada: FM6 takes it as it is) */

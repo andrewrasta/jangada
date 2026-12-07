@@ -771,9 +771,59 @@ static volatile uint8_t px_latch;
 static int8_t px_tap_fx = -1;
 static uint32_t px_tap_ms;
 
+#if BOARD_SMK37
+/* SMK-37 Pro: velocity keys and pads. Key k's velocity (a pad: its white key's, smk_input.h) */
+static uint32_t key_vel(uint32_t k)
+{
+    uint32_t v = fm1_in.key_vel[SMK_KEY_F3 + k];
+    return v ? v : 100u;
+}
+
+/* SMK-37 Pro: the keybed's 10 keys beyond the FM-1's 27 (C3..E3 below F3, G#5..C6 above G5) continue the keys: the
+ * selected track's key map (kb_map: QNT, ROOT, SCALE, TRN, the octave; DRUM's GM drum map) past either end, one
+ * note each at the key's velocity (no chord). They play only while the keys play: no layer held or locked, and not
+ * under the splash */
+static uint8_t ext_note[FM1_NKEY], ext_trk[FM1_NKEY];   /* note + 1 sounding, 0 = none */
+static volatile int16_t smk_bend14;             /* the pitch wheel, -8192..8191 (main.c smk_wheels) */
+static volatile uint8_t smk_modw;               /* the mod wheel, 0..127 */
+static void ext_keys_block(void)
+{
+    int32_t e;
+    while ((e = smk_extkey_take()) >= 0) {
+        uint32_t k = (uint32_t)e >> 8, v = (uint32_t)e & 0x7Fu, sel = song.sel % NTRK, n, mc;
+        if (k >= FM1_NKEY)
+            continue;
+        if (!v) {
+            if (ext_note[k]) {
+                n = ext_note[k] - 1u;
+                mc = trk_midi_ch(ext_trk[k] % NTRK);
+                input_off(&trk[ext_trk[k] % NTRK], n);
+                midi_out_event(0x08u | (0x80u | mc) << 8 | n << 16);
+                ext_note[k] = 0;
+            }
+            continue;
+        }
+        if (ext_note[k] || kb_boot_hold || kb_layer)
+            continue;
+        n = kb_map(&trk[sel], is_drum(&trk[sel]) ? (k + 27u - SMK_KEY_F3) % 27u
+                                                 : (uint32_t)((int32_t)k - (int32_t)SMK_KEY_F3));
+        if (n == KB_SILENT)
+            continue;
+        ext_note[k] = (uint8_t)(n + 1u);
+        ext_trk[k] = (uint8_t)sel;
+        mc = trk_midi_ch(sel);
+        input_on(&trk[sel], n, v);
+        midi_out_event(0x09u | (0x90u | mc) << 8 | n << 16 | v << 24);
+    }
+}
+#endif
+
 static void keyboard_block(void)
 {
     uint32_t cur = fm1_in.notes, ch, k;
+#if BOARD_SMK37
+    ext_keys_block();
+#endif
     ch = cur ^ kb_prev;                           /* keys also sound while entering steps */
     if (!ch)
         return;
@@ -789,6 +839,9 @@ static void keyboard_block(void)
         if (!((ch >> k) & 1u))
             continue;
         if ((cur >> k) & 1u) {                    /* the selected track; the key-up goes to the same one */
+#if BOARD_SMK37
+            uint32_t vel = key_vel(k);
+#endif
             if (kb_layer) {                       /* Jangada: a layer is held (ui_layers.c): no note, */
                 kb_note[k] = KB_SILENT;           /* and none to release */
                 if (kb_layer == LY_FX) {          /* FX: a white key = a punch-in effect (punch.c) */
@@ -834,16 +887,27 @@ static void keyboard_block(void)
                 per = strum_order(t, kb_nt[k], kb_n[k], o);
                 in_key = (uint8_t)(k + 1u);       /* (the arp keeps them as this key, #191) */
                 for (i = 0; i < kb_n[k]; i++) {
+#if BOARD_SMK37
+                    input_on_at(t, o[i], vel, i * per);
+                    midi_out_event(0x09u | (0x90u | mc) << 8 | (uint32_t)o[i] << 16 | vel << 24);
+#else
                     input_on_at(t, o[i], 100, i * per);
                     midi_out_event(0x09u | (0x90u | mc) << 8 | (uint32_t)o[i] << 16 | 100u << 24);
+#endif
                 }
                 in_key = 0;
                 continue;
             }
             in_key = (uint8_t)(k + 1u);
+#if BOARD_SMK37
+            input_on(&trk[kb_trk[k]], kb_note[k], vel);
+            in_key = 0;
+            midi_out_event(0x09u | (0x90u | mc) << 8 | (uint32_t)kb_note[k] << 16 | vel << 24);
+#else
             input_on(&trk[kb_trk[k]], kb_note[k], 100);
             in_key = 0;
             midi_out_event(0x09u | (0x90u | mc) << 8 | (uint32_t)kb_note[k] << 16 | 100u << 24);
+#endif
         } else {
             if ((k == 1u || k == 3u) && throw_keys)   /* a THROW let go: the sends glide back, the tails ring */
                 throw_keys &= (uint8_t)~(k == 1u ? 1u : 2u);
@@ -1740,6 +1804,42 @@ static struct { uint32_t pos; uint8_t left; } cnt;    /* the count-in: units int
 static int click_on(void) { return song.g[G_CLICK] == 2 || (song.g[G_CLICK] == 1 && song.rec); }
 
 /* everything that happens between two rendered blocks */
+#if BOARD_SMK37
+/* SMK-37 Pro: the wheels (main.c smk_wheels) as the selected track's own MIDI controllers, as if played on its
+ * channel: the pitch wheel its pitch bend (+-2 semitones; the drum track ignores it), the mod wheel its CC1, the
+ * mod matrix's MODW source (mod.c). Both go to MIDI OUT too. Another track selected: the one before is left
+ * unbent, its MODW at 0. Audio ISR, before the MIDI IN of the block (an incoming bend or CC1 for the same track
+ * wins until the wheel moves again) */
+static void smk_wheels_block(void)
+{
+    static uint8_t prev = 0xFF, lm = 0xFF;
+    static int32_t lb = 0x7FFFFFFF;
+    uint32_t sel = song.sel % NTRK, mc = trk_midi_ch(sel), m = smk_modw;
+    int32_t b = smk_bend14;
+    if (sel != prev) {
+        if (prev < NTRK) {
+            trk[prev].bend16 = 0;
+            trk[prev].mw = 0;
+        }
+        prev = (uint8_t)sel;
+        lb = 0x7FFFFFFF;
+        lm = 0xFF;
+    }
+    if (b != lb) {
+        uint32_t u = (uint32_t)(b + 8192);
+        lb = b;
+        if (!is_drum(&trk[sel]))
+            trk[sel].bend16 = (int16_t)((b * 32) / (b < 0 ? 8192 : 8191));
+        midi_out_event(0x0Eu | (0xE0u | mc) << 8 | (u & 0x7Fu) << 16 | ((u >> 7) & 0x7Fu) << 24);
+    }
+    if (m != lm) {
+        lm = (uint8_t)m;
+        trk[sel].mw = (uint8_t)m;
+        midi_out_event(0x0Bu | (0xB0u | mc) << 8 | 1u << 16 | m << 24);
+    }
+}
+#endif
+
 static uint32_t clk_adv;                            /* units the beat clock moved this block (fx.c DUCK) */
 static void events_block(uint32_t n)
 {
@@ -1825,6 +1925,9 @@ static void events_block(uint32_t n)
         t->armp = t->p[P_AMODE];
         t->aholdp = t->p[P_AHOLD];
     }
+#if BOARD_SMK37
+    smk_wheels_block();
+#endif
     keyboard_block();
     strum_tick(n);                                    /* STRUM: the chord notes due */
     if (mo_any && !midi_seq_out) {                    /* MIDI OUT = KEYS again: end what the sequencer had sent */

@@ -553,7 +553,11 @@ static void layers_input(uint32_t *pressed, uint32_t now)
         }
         if (fm1_in.notes)
             ly.used = 1;
+#if BOARD_SMK37
+        for (id = 0; id < FM1_NBTN; id++)               /* other buttons while held: no tap either */
+#else
         for (id = 0; id < 14u; id++)                    /* other buttons while held: no tap either */
+#endif
             if ((*pressed >> id) & 1u)
                 ly.used = 1;
     }

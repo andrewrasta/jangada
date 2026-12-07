@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Leo Kuroshita (@kurogedelic), Hügelton Instruments */
 /* FELUCCA: one compilation unit (the HAL is header-only). Order matters. */
 #include <stdint.h>
+#include "fm1_cc.h"
 #include "fm1_time.h"
 #include "fm1_sys.h"
 #include "fm1_irq.h"
@@ -10,10 +11,16 @@
 #ifndef FELUCCA_CPU2
 #define FELUCCA_CPU2 1           /* start the second core at power-on (main.c), on the supply it needs (hal/fm1_sys.h) */
 #endif
+#if BOARD_SMK37
+#include "smk_input.h"           /* SMK-37 Pro: keys, buttons, encoders, LEDs, pads, faders, wheels, battery */
+#else
 #include "fm1_input.h"
+#endif
 #include "fm1_timer.h"
 #include "fm1_audio.h"
+#if !BOARD_SMK37
 #include "fm1_adc.h"
+#endif
 #include "fm1_lcd_hw.h"
 #include "felucca_tables.h"
 
@@ -41,7 +48,11 @@
 #define FELUCCA_OTA_DRYRUN 0     /* 1 = stage, ask "success", then undo: no record, no reset */
 #endif
 #ifndef FELUCCA_ID
+#if BOARD_SMK37
+#define FELUCCA_ID SMK_MODEL "_900" /* package identity (build.py: the .fwsc marker string) */
+#else
 #define FELUCCA_ID "FM-1_900"    /* package identity (build.py: the .fwsc marker string) */
+#endif
 #endif
 #ifndef FELUCCA_CDC
 #define FELUCCA_CDC 1            /* USB CDC-ACM serial console */
@@ -54,7 +65,14 @@
 #endif
 #include "usb.c"
 #ifndef FELUCCA_UART
+#if BOARD_SMK37
+#define FELUCCA_UART 0           /* SMK-37: PH8 is key-matrix row 3, never UART RX; MIDI is on UART2 / PA3..PA4 */
+#else
 #define FELUCCA_UART 1           /* TRS MIDI IN on UART1 (the 3.5 mm jack; midi_uart.c) */
+#endif
+#endif
+#if BOARD_SMK37 && FELUCCA_UART
+#error "BOARD_SMK37: midi_uart.c is the FM-1 MIDI IN driver (RX on PH8, a key-matrix row on the SMK)"
 #endif
 #if FELUCCA_UART
 #include "midi_uart.c"
@@ -97,11 +115,22 @@ static void audio_silence(void)                 /* IRQs off: the DMA would loop 
     for (i = 0; i < sizeof abuf / sizeof abuf[0]; i++)
         abuf[i] = 0;
 }
+#if BOARD_SMK37
+static void st_stock_release(void);             /* storage.c: the stock mapping's end marker */
+static int st_in_usrflash(uint32_t off);
+#endif
 static int st_erase(uint32_t off)
 {
     uint32_t took;
+#if BOARD_SMK37
+    if (!FL_STORE_OK(off, 0x1000u) && !FL_STOCKTAG_OK(off, 0x1000u))
+        return -8;
+    if (st_in_usrflash(off))
+        st_stock_release();                     /* before the first erase in USRFLASH: see storage.c */
+#else
     if (!FL_STORE_OK(off, 0x1000u))
         return -8;
+#endif
     audio_silence();
     return fl_erase4k(off, &took);
 }
@@ -120,7 +149,11 @@ static int st_prog(uint32_t off, const void *src, uint32_t n)
 #endif
 #if FELUCCA_OTA
 static uint8_t recovery_active;              /* Jangada: the USB rescue runs (recovery.c) */
+#if BOARD_SMK37
+#define OTA_IDENTITY (recovery_active ? SMK_MODEL "_000" : FELUCCA_ID)   /* rescue: any package installs */
+#else
 #define OTA_IDENTITY (recovery_active ? "FM-1_000" : FELUCCA_ID)   /* rescue: any package installs */
+#endif
 #include "ota.c"
 static void recovery_poll(void);
 static uint32_t ota_now_ms(void) { return fm1_ms; }
@@ -148,7 +181,11 @@ static int ota_prog(uint32_t off, const void *p, uint32_t n)
 static int ota_fread(uint32_t off, void *p, uint32_t n) { return st_read(off, p, n); }
 static void ota_show(uint32_t step, int32_t code)
 {
+#if BOARD_SMK37   /* step 5 stays on screen while the loader writes the flash: say so */
+    static const char *const STEP[] = {"", "PACKAGE", "CHECK HEAD", "LOADER", "CONFIRM", "UPDATING..."};
+#else
     static const char *const STEP[] = {"", "PACKAGE", "CHECK HEAD", "LOADER", "CONFIRM", "RESTART"};
+#endif
     char b[24];
     if (recovery_active)
         return;                              /* keep the polled USB alive during the update */
